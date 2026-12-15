@@ -1,0 +1,99 @@
+name: Windows desktop build
+on:
+  push:
+    branches: [main]
+    paths: ['**.py', 'requirements.txt', '.github/workflows/windows-desktop.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: python -m pip install "numpy==2.3.5" "Pillow==13.0.0" "scipy==1.17.0" "pyinstaller==6.19.0"
+      - name: Test unchanged application
+        run: python -m unittest discover -s tests -v
+      - name: Build portable Windows EXE
+        shell: pwsh
+        run: |
+          @'
+          import runpy
+          import app
+          import sys
+          if len(sys.argv) == 3 and sys.argv[1] == "--verify-bundle":
+              import hashlib, json
+              from pathlib import Path
+              from tempfile import TemporaryDirectory
+              import numpy as np
+              from PIL import Image
+              from app_service import propose, save_background, save_ora, save_zip
+              from manual_core import extract
+              from zipfile import ZipFile
+              with TemporaryDirectory() as work:
+                  work = Path(work)
+                  rng = np.random.default_rng(2048)
+                  pixels = np.full((440,320,3), [95,151,200], dtype=np.uint8)
+                  for x,y in [(57,68),(178,270)]:
+                      mini = Image.fromarray(rng.integers(16,182,(10,10,3),dtype=np.uint8))
+                      patch=np.array(mini.resize((85,85),Image.Resampling.BICUBIC))
+                      patch[:,2::3,0]//=2
+                      pixels[y:y+85,x:x+85]=patch
+                  im=Image.fromarray(pixels)
+                  boxes=propose(im)
+                  assert len(boxes)==2
+                  out=work/"out"
+                  extract(im,out,boxes)
+                  save_background(out,work/"background.png")
+                  save_ora(out,work/"output.ora")
+                  save_zip(out,work/"output.zip")
+                  visible=np.asarray(Image.open(work/"background.png"))
+                  mark=np.asarray(Image.open(out/"mask.png"))>0
+                  assert not visible[mark].any()
+                  assert np.array_equal(visible[~mark,:3],pixels[~mark])
+                  def sha(b): return hashlib.sha256(b).hexdigest()
+                  def layers(package):
+                      with ZipFile(package) as z:
+                          return {k:sha(z.read(k)) for k in sorted(z.namelist())}
+                  result={"boxes":boxes, "background":sha(visible.tobytes()),
+                          "template":sha(np.asarray(Image.open(out/"template.png")).tobytes()),
+                          "mask":sha(mark.tobytes()), "ora":layers(work/"output.ora"),
+                          "zip":layers(work/"output.zip")}
+                  Path(sys.argv[2]).write_text(json.dumps(result,sort_keys=True),encoding="utf-8")
+          else:
+              root=app.tk.Tk()
+              app.Application(root)
+              root.mainloop()
+          '@ | Set-Content -Encoding UTF8 native_entry.py
+          python native_entry.py --verify-bundle source.json
+          if ($LASTEXITCODE -ne 0) { throw "Source check failed" }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name Pinverse-Collage-Tool native_entry.py
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+      - name: Compare packaged results and check desktop startup
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path 'dist/Pinverse-Collage-Tool.exe').Path
+          $v = Start-Process -FilePath $exe -ArgumentList @('--verify-bundle','bundle.json') -PassThru -Wait
+          if ($v.ExitCode -ne 0 -or !(Test-Path bundle.json)) { throw "Packaged checks failed" }
+          if ((Get-FileHash source.json).Hash -ne (Get-FileHash bundle.json).Hash) { throw "Source and bundled pixel or export results differ" }
+          & $exe
+          for ($i=0; $i -lt 24; $i++) {
+            Start-Sleep -Milliseconds 500
+            $window = Get-Process -Name 'Pinverse-Collage-Tool' -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0
+            if ($window) { break }
+          }
+          if (!$window) { throw "GUI window did not open" }
+          $window | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+          (Get-FileHash $exe -Algorithm SHA256).Hash | Set-Content dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pinverse-Collage-Tool-Windows
+          path: |
+            dist/Pinverse-Collage-Tool.exe
+            dist/SHA256.txt
+          retention-days: 14
