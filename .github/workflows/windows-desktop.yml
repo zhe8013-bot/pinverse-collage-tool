@@ -81,7 +81,7 @@ jobs:
           $v = Start-Process -FilePath $exe -ArgumentList @('--verify-bundle','bundle.json') -PassThru -Wait
           if ($v.ExitCode -ne 0 -or !(Test-Path bundle.json)) { throw "Packaged checks failed" }
           if ((Get-FileHash source.json).Hash -ne (Get-FileHash bundle.json).Hash) { throw "Source and bundled pixel or export results differ" }
-          & $exe
+          Start-Process -FilePath $exe
           for ($i=0; $i -lt 24; $i++) {
             Start-Sleep -Milliseconds 500
             $window = Get-Process -Name 'Pinverse-Collage-Tool' -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0
