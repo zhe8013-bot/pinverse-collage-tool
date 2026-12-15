@@ -2,7 +2,11 @@
 
 从一张已合成的拼贴图里扣除旧照片，得到**原生尺寸的透明底图**和**可独立替换的白色照片槽**。能先找近方形照片候选，也能不依赖识别，直接手工画框。处理全程离线，不上传、不调用模型或 API，**没有背景补画、补纹或修复算法**。
 
-## Windows
+## Windows 便携版
+
+**[下载 64 位 Windows 版 .exe](https://github.com/zhe8013-bot/pinverse-collage-tool/releases/latest/download/Pinverse-Collage-Tool.exe)**。下载后双击打开，不用安装 Python、解压或运行终端命令。它不需要管理员权限；程序首次运行可能稍慢，因为会解包内置运行环境。发布页同时提供 SHA256 校验值。
+
+## Windows 从源码运行
 
 1. 安装 64 位 Python 3.11 或 3.12，保留安装程序的 Tcl/Tk 组件。建议勾选“Add Python to PATH”。
 2. 解压此项目，双击 `start-windows.bat`。第一次会建立隔离环境，并在依赖缺失时安装 Pillow、NumPy、SciPy；安装需要联网，装好后运行可完全断网。如希望连安装也离线，可提前下载依赖 wheel，见下方。

@@ -1,0 +1,53 @@
+name: Publish Windows v0.1.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-windows-v0.1.0.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-windows-v0.1.0
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      TAG: v0.1.0
+      TESTED_COMMIT: 3431c594e1983e86d74142fe131592df7f0072d6
+      EXPECTED_EXE_SHA256: 9cdee1376d455a2f76889595c869002bb6b26915fca07c56e6892e3b273d93fd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm the release still uses the tested application
+        run: git diff --exit-code "$TESTED_COMMIT" HEAD -- app.py app_service.py manual_core.py square_detect.py requirements.txt start-windows.bat start-local.sh tests .github/workflows/windows-desktop.yml
+      - name: Retrieve the verified Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: Pinverse-Collage-Tool-Windows
+          run-id: 49506415910
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify download and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sha256sum dist/Pinverse-Collage-Tool.exe | cut -d ' ' -f 1)" = "$EXPECTED_EXE_SHA256"
+          printf '%s  %s\n' "$EXPECTED_EXE_SHA256" Pinverse-Collage-Tool.exe > dist/SHA256.txt
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; will not overwrite published files.'
+            exit 0
+          fi
+          cat > release-notes.md <<'NOTES'
+          **64 位 Windows 便携版**：下载 `Pinverse-Collage-Tool.exe` 后直接双击。不需要 Python、不需要解压，也不用打开终端。
+
+          保留自动方形框候选、手动框选、原图与透明底图预览、透明 PNG、PNG 图层包和 ORA 导出。程序离线运行，不上传图像，不进行背景补全。
+
+          此可执行文件已在 Windows 构建机验证窗口启动；同一测试图和同一组框的底图、白槽图、蒙版及图层导出与打包前一致。
+          NOTES
+          gh release create "$TAG" dist/Pinverse-Collage-Tool.exe dist/SHA256.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.1.0 · Windows 免安装版" --notes-file release-notes.md
