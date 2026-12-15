@@ -20,18 +20,15 @@ def read_display(path):
 
 
 def propose(im):
-    """CPU-bounded detection at preview scale, with native half-open coordinates."""
-    import numpy as np
-    from square_detect import square_candidates
-    mini=im.copy()
-    mini.thumbnail((1440,1440),Image.Resampling.LANCZOS)
-    sx,sy=im.width/mini.width,im.height/mini.height
-    boxes=[]
-    for x,y,w,h in square_candidates(np.asarray(mini)):
-        box=tuple(round(k) for k in (x*sx,y*sy,(x+w)*sx,(y+h)*sy))
-        if not any(overlaps(box,previous) for previous in boxes):
-            boxes.append(box)
-    return boxes[:64]
+    # Ordered half-open full-photo candidates; close overlaps are intentional.
+    from photo_detect import photo_candidates
+    rows=sorted(photo_candidates(im),key=lambda row:-row.get('front_rank',0))
+    return [(x,y,x+w,y+h) for row in rows for x,y,w,h in [row['bbox']]]
+
+
+def stickers(im,boxes):
+    from sticker_detect import propose_stickers
+    return propose_stickers(im,photo_boxes=boxes,limit=20)
 
 
 def overlaps(a,b):

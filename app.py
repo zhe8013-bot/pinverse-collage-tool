@@ -7,7 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageChops, ImageFilter, ImageTk
 
 import app_service as service
 
@@ -19,6 +19,7 @@ SECONDARY = '#4e5549'
 GOOD = '#1b623f'
 PREVIEW = '#232925'
 HIGHLIGHT = '#5ee298'
+STICKER_INK = '#ffce8d'
 FONT = ('Microsoft YaHei UI', 10)
 FILES = [('图片', '*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff'), ('所有文件', '*.*')]
 TABS = {'原图 / 框选':'original', '透明底图':'background', '白槽预览':'template', '照片蒙版':'mask'}
@@ -46,6 +47,11 @@ class Application:
         self.image=self.path=self.result=self.doc=None
         self.output_images={}
         self.boxes=[]
+        self.stickers=[]
+        self.history=[]
+        self.sticker_overlay=None
+        self.trace_on=False
+        self.trace=[]
         self.pressed=self.active=None
         self.photo=self.draw_timer=None
         self.fit=(0,0,1,1)
@@ -60,9 +66,9 @@ class Application:
         theme=ttk.Style(self.window)
         theme.theme_use('clam')
         theme.configure('.',font=FONT)
-        theme.configure('Peel.TButton',padding=(9,8),background='#ecefe8',foreground=INK,borderwidth=0)
+        theme.configure('Peel.TButton',padding=(9,6),background='#ecefe8',foreground=INK,borderwidth=0)
         theme.map('Peel.TButton',background=[('disabled','#f0f0ea'),('active','#dce9da')])
-        theme.configure('Go.TButton',padding=(12,9),background=GOOD,foreground='white',borderwidth=0)
+        theme.configure('Go.TButton',padding=(12,7),background=GOOD,foreground='white',borderwidth=0)
         theme.map('Go.TButton',background=[('disabled','#e1e6de'),('active','#2b8056')],
                   foreground=[('disabled','#737d71')])
         theme.configure('TCombobox',padding=5)
@@ -101,11 +107,13 @@ class Application:
             return b
         label('1   选择图片')
         self.open_btn=button('打开图片…',self.open_dialog)
-        label('2   调整照片槽')
-        self.detect_btn=button('识别方图候选',self.auto)
-        self.undo_btn=button('撤销最后一个框',self.undo)
-        self.clear_btn=button('清空框选',self.clear)
-        label('按住左键拖放画框；右键点框删除。框住整张原照片，避免残留边缘。',True)
+        label('2   照片和贴纸')
+        self.detect_btn=button('找整张照片',self.auto)
+        self.sticker_btn=button('找贴纸轮廓',self.auto_stickers)
+        self.trace_btn=button('手绘贴纸轮廓',self.toggle_trace)
+        self.undo_btn=button('撤销',self.undo)
+        self.clear_btn=button('清空选区',self.clear)
+        label('左键拖框补照片；右键点框或轮廓删除。',True)
         label('3   预览并保存')
         self.run_btn=button('生成预览',self.generate,True)
         self.export_btn=button('导出 PNG 图层包…',self.export_zip)
@@ -123,10 +131,11 @@ class Application:
 
     def refresh(self):
         current=self.image is not None
-        for btn,on in [(self.open_btn,True),(self.detect_btn,current),
-                       (self.undo_btn,current and bool(self.boxes)),
-                       (self.clear_btn,current and bool(self.boxes)),
-                       (self.run_btn,current and bool(self.boxes)),
+        has_parts=bool(self.boxes or self.stickers)
+        for btn,on in [(self.open_btn,True),(self.detect_btn,current),(self.sticker_btn,current),(self.trace_btn,current),
+                       (self.undo_btn,current and bool(self.history)),
+                       (self.clear_btn,current and has_parts),
+                       (self.run_btn,current and has_parts),
                        (self.export_btn,self.result is not None),
                        (self.ora_btn,self.result is not None),(self.background_btn,self.result is not None)]:
             btn.configure(state=('normal' if on and not self.busy else 'disabled'))
@@ -182,8 +191,12 @@ class Application:
             self.path=Path(path)
             self.image=data
             self.boxes.clear()
+            self.stickers.clear()
+            self.history.clear()
+            self.trace_on=False
+            self.trace_btn.configure(text='手绘贴纸轮廓')
             self.discard_result()
-            self.status.set('框出要替换的照片；也可先识别方图候选，再手动修正。')
+            self.status.set('可先找整张照片和贴纸轮廓，再手动核对。')
             self.describe()
             self.draw()
         self.async_job(lambda:service.read_display(path),loaded,'正在读取图片…')
@@ -193,7 +206,7 @@ class Application:
         if self.doc:
             self.info.set(f"{self.image.width} × {self.image.height} px\n{len(self.doc['slots'])} 个照片槽 · {len(self.doc['layers'])} 个图层")
         else:
-            self.info.set(f'{self.image.width} × {self.image.height} px\n已框选 {len(self.boxes)} 个照片槽')
+            self.info.set(f'{self.image.width} × {self.image.height} px\n{len(self.boxes)} 个照片位 · {len(self.stickers)} 个贴纸')
 
     def schedule_draw(self):
         if self.draw_timer is not None:self.window.after_cancel(self.draw_timer)
@@ -238,6 +251,25 @@ class Application:
             self.canvas.create_rectangle(x0,y0,x1,y1,outline=HIGHLIGHT,width=2,tags='boxes')
             self.canvas.create_rectangle(x0,y0,x0+23,y0+19,fill=GOOD,outline='',tags='boxes')
             self.canvas.create_text(x0+11,y0+9,text=i,fill='white',font=(FONT[0],9),tags='boxes')
+        if self.stickers:
+            overlay=Image.new('RGBA',(w,h))
+            labels=[]
+            for i,row in enumerate(self.stickers,1):
+                bx,by,bw,bh=row['bbox']
+                mask=Image.fromarray(row['alpha']).resize((max(1,round(bw*sx)),max(1,round(bh*sy))),Image.Resampling.BILINEAR)
+                mask=mask.point(lambda a:255 if a>=28 else 0)
+                pad=Image.new('L',(mask.width+4,mask.height+4))
+                pad.paste(mask,(2,2))
+                edge=ImageChops.subtract(pad.filter(ImageFilter.MaxFilter(3)),pad.filter(ImageFilter.MinFilter(3)))
+                tint=Image.new('RGBA',edge.size,STICKER_INK)
+                tint.putalpha(edge)
+                overlay.alpha_composite(tint,(round(bx*sx)-2,round(by*sy)-2))
+                labels.append((x+(bx+bw/2)*sx,max(y+10,y+by*sy-11),i))
+            self.sticker_overlay=ImageTk.PhotoImage(overlay)
+            self.canvas.create_image(x,y,image=self.sticker_overlay,anchor='nw',tags='boxes')
+            for cx,cy,i in labels:
+                self.canvas.create_text(cx+1,cy+1,text=str(i),fill='#2a1812',font=(FONT[0],11,'bold'),tags='boxes')
+                self.canvas.create_text(cx,cy,text=str(i),fill=STICKER_INK,font=(FONT[0],11,'bold'),tags='boxes')
 
     def editable(self):
         return self.image is not None and self.view.get()=='原图 / 框选'
@@ -249,12 +281,24 @@ class Application:
         x,y,w,h=self.fit
         if not self.editable() or self.busy or not(x<=evt.x<=x+w and y<=evt.y<=y+h):return
         self.pressed=self.point(evt)
-        self.active=self.canvas.create_rectangle(evt.x,evt.y,evt.x,evt.y,outline=HIGHLIGHT,width=2,dash=(4,2))
+        if self.trace_on:
+            self.trace=[self.pressed]
+            self.active=self.canvas.create_line(evt.x,evt.y,evt.x+1,evt.y,fill=STICKER_INK,width=2)
+        else:
+            self.active=self.canvas.create_rectangle(evt.x,evt.y,evt.x,evt.y,outline=HIGHLIGHT,width=2,dash=(4,2))
 
     def drag_rect(self,evt):
         if self.active is None:return
         x,y,w,h=self.fit
         a,b=self.pressed
+        if self.trace_on:
+            pt=self.point(evt)
+            if self.trace[-1]!=pt and len(self.trace)<3000:
+                self.trace.append(pt)
+                screen=[v for px,py in self.trace for v in
+                        (x+w*px/self.image.width,y+h*py/self.image.height)]
+                if len(screen)>=4:self.canvas.coords(self.active,*screen)
+            return
         self.canvas.coords(self.active,x+w*a/self.image.width,y+h*b/self.image.height,
                            min(x+w,max(x,evt.x)),min(y+h,max(y,evt.y)))
 
@@ -262,69 +306,141 @@ class Application:
         if self.active is None:return
         self.canvas.delete(self.active)
         self.active=None
+        if self.trace_on:
+            from PIL import ImageDraw
+            import numpy as np
+            self.pressed=None
+            pts=self.trace+[self.point(evt)]
+            self.trace=[]
+            if len(set(pts))<4 or len(self.stickers)>=32:return
+            xs,ys=zip(*pts)
+            x,y=min(xs),min(ys)
+            r,b=min(self.image.width,max(xs)+1),min(self.image.height,max(ys)+1)
+            if min(r-x,b-y)<4:return
+            cut=Image.new('L',(r-x,b-y))
+            ImageDraw.Draw(cut).polygon([(a-x,b-y) for a,b in pts],fill=255)
+            if not cut.getbbox():return
+            self.remember()
+            self.stickers.append({'bbox':[x,y,r-x,b-y],'alpha':np.array(cut),'name':'手绘贴纸','confirmed':True})
+            self.boxes_changed()
+            return
         a,b=self.pressed
         c,d=self.point(evt)
         box=(min(a,c),min(b,d),max(a,c),max(b,d))
         self.pressed=None
         if box[2]-box[0]<4 or box[3]-box[1]<4:return
-        if len(self.boxes)>=64 or any(service.overlaps(box,other) for other in self.boxes):
-            self.status.set('框不能相互覆盖，最多 64 个。右键点旧框可删除。')
+        if len(self.boxes)>=64 or box in self.boxes:
+            self.status.set('照片框最多 64 个，不能重复同一个框。')
             self.window.bell()
             return
+        self.remember()
         self.boxes.append(box)
         self.boxes_changed()
+
+    def remember(self):
+        self.history=(self.history+[(list(self.boxes),list(self.stickers))])[-15:]
 
     def remove_rect(self,evt):
         if not self.editable() or self.busy:return
         x,y=self.point(evt)
-        for i,(a,b,c,d) in enumerate(self.boxes):
+        sx=self.fit[2]/self.image.width
+        sy=self.fit[3]/self.image.height
+        for i in range(len(self.stickers)-1,-1,-1):
+            row=self.stickers[i]
+            bx,by,bw,bh=row['bbox']
+            hit=(bx<=x<bx+bw and by<=y<by+bh and row['alpha'][y-by,x-bx]>=28)
+            number=(abs((x-bx-bw/2)*sx)<=9 and abs(y*sy-max(10,by*sy-11))<=9)
+            if hit or number:
+                self.remember()
+                del self.stickers[i]
+                self.boxes_changed()
+                return
+        for i in range(len(self.boxes)-1,-1,-1):
+            a,b,c,d=self.boxes[i]
             if a<=x<c and b<=y<d:
+                self.remember()
                 del self.boxes[i]
                 self.boxes_changed()
-                break
+                return
 
     def boxes_changed(self):
         self.discard_result()
         self.describe()
         self.draw_boxes()
-        self.status.set(f'{len(self.boxes)} 个照片槽 · 检查边缘后生成预览')
+        self.status.set(f'{len(self.boxes)} 个照片位 · {len(self.stickers)} 个贴纸 · 生成前核对')
 
     def undo(self):
-        if self.busy or not self.boxes:return
-        self.boxes.pop()
+        if self.busy or not self.history:return
+        self.boxes,self.stickers=self.history.pop()
         self.boxes_changed()
         self.draw()
 
     def clear(self):
-        if self.busy or not self.boxes:return
+        if self.busy or not(self.boxes or self.stickers):return
+        self.remember()
         self.boxes.clear()
+        self.stickers.clear()
         self.boxes_changed()
         self.draw()
 
     def auto(self):
         if self.busy or self.image is None:return
-        if self.boxes and not messagebox.askyesno('替换框选？','自动识别会覆盖当前框选。',parent=self.window):
+        if self.boxes and not messagebox.askyesno('替换框选？','会替换当前的照片框，不影响贴纸轮廓。',parent=self.window):
             return
         def received(boxes):
             if not boxes:
-                self.status.set('没有足够可靠的方图候选。试试手动拖框。')
+                self.status.set('没找到足够可靠的整张照片。请手动拖框。')
                 return
+            self.remember()
             self.boxes=list(boxes)
-            self.view.set('原图 / 框选')
             self.boxes_changed()
             self.draw()
-            self.status.set(f'找到 {len(boxes)} 个方图候选 · 请核对，再生成。')
-        self.async_job(lambda:service.propose(self.image),received,'正在寻找近方形的照片边界…')
+            self.status.set(f'{len(boxes)} 个整张照片候选 · 请核对大小和重叠位置。')
+        self.async_job(lambda:service.propose(self.image),received,'正在检查完整照片边界…')
+
+    def auto_stickers(self):
+        if self.busy or self.image is None:return
+        def received(rows):
+            self.remember()
+            manual=[p for p in self.stickers if p.get('confirmed')]
+            rows=list(rows)[:32-len(manual)]
+            self.stickers=manual+rows
+            self.boxes_changed()
+            self.draw()
+            self.status.set(f'{len(rows)} 个贴纸轮廓候选 · 保留 {len(manual)} 个手绘选区。右键删除误选。')
+        self.async_job(lambda:service.stickers(self.image,list(self.boxes)),received,'正在提取贴纸轮廓…')
+
+    def toggle_trace(self):
+        if self.busy or not self.image:return
+        self.trace_on=not self.trace_on
+        self.view.set('原图 / 框选')
+        self.trace_btn.configure(text='返回照片框选' if self.trace_on else '手绘贴纸轮廓')
+        self.draw()
+        self.status.set('按住左键顺着贴纸描一圈，松开闭合。适合补选实色贴纸。' if self.trace_on else '照片框选模式 · 左键拖动。')
 
     def generate(self):
         if self.busy or self.image is None:return
         self.serial+=1
         dest=self.work/f'result-{self.serial}'
         boxes=self.boxes.copy()
+        stickers=self.stickers.copy()
+        pending=sum(not item.get('confirmed',False) for item in stickers)
+        if pending:
+            decision=messagebox.askyesnocancel(
+                '确认贴纸候选',
+                f'{pending} 个自动贴纸候选。确定轮廓不包含照片片段或误选文字？\n\n'
+                '是：导出候选。否：只导出手绘贴纸和照片位。取消：回去用右键删除误选。',
+                parent=self.window)
+            if decision is None:return
+            if not decision:
+                stickers=[item for item in stickers if item.get('confirmed',False)]
+        if not boxes and not stickers:
+            self.status.set('没有确认的可导出选区。')
+            return
         image=self.image
         def run():
             from manual_core import extract
-            result=extract(image,dest,boxes)
+            result=extract(image,dest,boxes,stickers=stickers,allow_overlap=True)
             previews={}
             for kind in ('background','template','mask'):
                 with Image.open(dest/(kind+'.png')) as im:
@@ -340,7 +456,7 @@ class Application:
             self.describe()
             self.draw()
             self.status.set('完成 · 切换「透明底图」检查照片边缘；确认后再导出。')
-        self.async_job(run,ready,'正在扣除照片区域并生成白槽…')
+        self.async_job(run,ready,'正在分离贴纸并生成可替换照片位…')
 
     def save(self,title,ext,write):
         if self.busy or not self.result:return

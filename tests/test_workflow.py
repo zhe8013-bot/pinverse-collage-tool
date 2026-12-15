@@ -69,8 +69,10 @@ class WorkflowTests(unittest.TestCase):
             pixels[y:y+85,x:x+85]=box
         found=propose(Image.fromarray(pixels))
         self.assertEqual(len(found),2)
-        self.assertTrue(overlaps(found[0],(57,68,142,153)))
-        self.assertTrue(overlaps(found[1],(178,270,263,355)))
+        # Detection is returned in inferred stacking order, which need not be raster order.
+        top,bottom=sorted(found,key=lambda b:b[1])
+        self.assertTrue(overlaps(top,(57,68,142,153)))
+        self.assertTrue(overlaps(bottom,(178,270,263,355)))
 
     def test_opaque_boundaries(self):
         with TemporaryDirectory() as d:

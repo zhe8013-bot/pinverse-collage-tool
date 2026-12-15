@@ -32,7 +32,7 @@ jobs:
               from tempfile import TemporaryDirectory
               import numpy as np
               from PIL import Image
-              from app_service import propose, save_background, save_ora, save_zip
+              from app_service import propose, stickers as suggest_stickers, save_background, save_ora, save_zip
               from manual_core import extract
               from zipfile import ZipFile
               with TemporaryDirectory() as work:
@@ -48,19 +48,24 @@ jobs:
                   boxes=propose(im)
                   assert len(boxes)==2
                   out=work/"out"
-                  extract(im,out,boxes)
+                  yy,xx=np.ogrid[:26,:36]
+                  alpha=np.where(((xx-17)/15)**2+((yy-12)/10)**2<1,255,0).astype(np.uint8)
+                  suggestions=suggest_stickers(im,boxes)
+                  doc=extract(im,out,boxes,stickers=[dict(bbox=[19,15,36,26],alpha=alpha)],allow_overlap=True)
+                  assert doc["layers"][-1]["kind"]=="sticker"
                   save_background(out,work/"background.png")
                   save_ora(out,work/"output.ora")
                   save_zip(out,work/"output.zip")
                   visible=np.asarray(Image.open(work/"background.png"))
                   mark=np.asarray(Image.open(out/"mask.png"))>0
                   assert not visible[mark].any()
-                  assert np.array_equal(visible[~mark,:3],pixels[~mark])
+                  opaque=visible[:,:,3]>0
+                  assert np.array_equal(visible[opaque,:3],pixels[opaque])
                   def sha(b): return hashlib.sha256(b).hexdigest()
                   def layers(package):
                       with ZipFile(package) as z:
                           return {k:sha(z.read(k)) for k in sorted(z.namelist())}
-                  result={"boxes":boxes, "background":sha(visible.tobytes()),
+                  result={"boxes":boxes, "suggestions":[[r["bbox"],sha(r["alpha"].tobytes())] for r in suggestions], "background":sha(visible.tobytes()),
                           "template":sha(np.asarray(Image.open(out/"template.png")).tobytes()),
                           "mask":sha(mark.tobytes()), "ora":layers(work/"output.ora"),
                           "zip":layers(work/"output.zip")}
@@ -89,7 +94,8 @@ jobs:
           }
           if (!$window) { throw "GUI window did not open" }
           $window | ForEach-Object { $_.CloseMainWindow() | Out-Null }
-          (Get-FileHash $exe -Algorithm SHA256).Hash | Set-Content dist/SHA256.txt
+          $sum = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  Pinverse-Collage-Tool.exe" | Set-Content -Encoding ascii dist/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: Pinverse-Collage-Tool-Windows

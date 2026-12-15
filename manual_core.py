@@ -38,9 +38,9 @@ def read_rgb(source):
         return _opaque(image)
 
 
-def selection(shape, boxes):
+def selection(shape, boxes, *, allow_overlap=False, allow_empty=False):
     h, w = shape
-    if not isinstance(boxes, (list, tuple)) or not 1 <= len(boxes) <= MAX_SLOTS:
+    if not isinstance(boxes, (list, tuple)) or not (0 if allow_empty else 1) <= len(boxes) <= MAX_SLOTS:
         raise ValueError(f'请框选 1 到 {MAX_SLOTS} 个照片区域。')
     mask = np.zeros((h, w), dtype=bool)
     clean = []
@@ -52,25 +52,42 @@ def selection(shape, boxes):
         if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
             raise ValueError(f'第 {i} 个框超出图片范围，或没有面积。')
         region = mask[y0:y1, x0:x1]
-        if region.any():
+        if not allow_overlap and region.any():
             raise ValueError(f'第 {i} 个框与其他照片框重叠。')
         region[:] = True
         clean.append((x0,y0,x1,y1))
     return clean, mask
 
 
-def extract(source, out, boxes):
+def extract(source, out, boxes, *, stickers=(), allow_overlap=False):
     """Create a single editable white slot for each half-open rectangle (x0,y0,x1,y1)."""
     root=Path(out)
     if root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir()))):
         raise ValueError('请选择新的输出目录或一个空目录。')
     rgb=read_rgb(source)
     h,w=rgb.shape[:2]
-    boxes,mask=selection((h,w),boxes)
+    boxes,mask=selection((h,w),boxes,allow_overlap=allow_overlap,allow_empty=bool(stickers))
+    if len(stickers)>32:
+        raise ValueError('贴纸最多 32 个。')
+    foreground=[]
+    for i,row in enumerate(stickers,1):
+        bx=row.get('bbox')
+        if (not isinstance(bx,(tuple,list)) or len(bx)!=4
+                or any(isinstance(v,(bool,np.bool_)) or not isinstance(v,Integral) for v in bx)):
+            raise ValueError(f'贴纸 {i} 的边界无效。')
+        x,y,u,v=map(int,bx)
+        a=np.asarray(row.get('alpha'))
+        if (not(0<=x<x+u<=w and 0<=y<y+v<=h) or a.shape!=(v,u)
+                or a.dtype!=np.uint8 or not a.any()):
+            raise ValueError(f'贴纸 {i} 的形状无效。')
+        foreground.append((x,y,u,v,a))
+
     background=np.zeros((h,w,4),dtype=np.uint8)
     background[:,:,:3]=rgb
     background[:,:,3]=255
     background[mask]=0
+    for x,y,u,v,a in foreground:
+        background[y:y+v,x:x+u][a>0]=0
     root.parent.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(prefix='.manual-',dir=root.parent) as staging:
         dest=Path(staging)
@@ -88,17 +105,29 @@ def extract(source, out, boxes):
             mask_name=f'masks/slot-{i:02d}.png'
             png(Image.new('RGBA',bbox[2:],'white'),file)
             png(Image.new('L',bbox[2:],255),mask_name)
-            layers.append(dict(id=i,name=f'Photo {i:02d}',kind='slot',z=20,file=file,bbox=bbox))
+            layers.append(dict(id=i,name=f'Photo {i:02d}',kind='slot',z=20+i/100,file=file,bbox=bbox))
             slots.append(dict(id=i,file=file,mask=mask_name,bbox=bbox,confidence='manual'))
-        template=rgb.copy()
-        template[mask]=255
-        png(Image.fromarray(template),'template.png')
+        template=back.copy()
+        for x0,y0,x1,y1 in boxes:
+            template.paste('white',(x0,y0,x1,y1))
+        for i,(x,y,u,v,a) in enumerate(foreground,1):
+            patch=np.zeros((v,u,4),dtype=np.uint8)
+            patch[:,:,:3]=rgb[y:y+v,x:x+u]
+            patch[:,:,3]=a
+            patch[a==0]=0
+            layer=Image.fromarray(patch)
+            file=f'layers/sticker-{i:02d}.png'
+            png(layer,file)
+            template.alpha_composite(layer,(x,y))
+            layers.append(dict(id=i,name=f'贴纸 {i:02d}',kind='sticker',z=30,file=file,bbox=[x,y,u,v],
+                               confidence='reviewed visible-mask estimate'))
+        png(template.convert('RGB') if template.getchannel('A').getextrema()==(255,255) else template,'template.png')
         png(Image.fromarray(mask.astype(np.uint8)*255),'mask.png')
-        doc=dict(format='peel-portable-v4',scene='manual',mode='guided',
+        doc=dict(format='peel-portable-v5',scene='manual',mode='guided',
                  canvas=[w,h],layers=layers,slots=slots,background='background.png',
                  photo_holes='mask.png',background_alpha='transparent-inside-rectangles',
-                 provenance='Original oriented RGB retained byte-for-byte outside the reviewed rectangles. '
-                 'Inside each rectangle the background has RGBA (0,0,0,0). '
+                 provenance='Original oriented RGB retained byte-for-byte outside reviewed photo boxes and sticker masks. '
+                 'Photo boxes and chosen sticker silhouettes are transparent in the background. '
                  'No pixels are reconstructed; source content outside the selections is not removed.')
         (dest/'manifest.json').write_text(json.dumps(doc,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
         if root.exists():
